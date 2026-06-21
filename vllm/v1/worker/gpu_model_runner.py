@@ -31,7 +31,7 @@ from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadata
 from vllm.v1.core.encoder_cache_manager import compute_encoder_budget
 from vllm.v1.kv_cache_interface import (AttentionSpec, FullAttentionSpec,
                                         KVCacheConfig, KVCacheSpec,
-                                        SlidingWindowSpec)
+                                        SlidingWindowSpec, SparseAttentionSpec)
 from vllm.v1.outputs import (EMPTY_MODEL_RUNNER_OUTPUT, LogprobsTensors,
                              ModelRunnerOutput)
 from vllm.v1.sample.metadata import SamplingMetadata
@@ -384,6 +384,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             req_state = self.requests[req_id]
 
             # Update the cached states.
+            prev_num_computed_tokens = req_state.num_computed_tokens
             num_computed_tokens = req_data.num_computed_tokens
             req_state.num_computed_tokens = num_computed_tokens
             # Add the sampled token(s) from the previous step (if any).
@@ -417,8 +418,27 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Update the persistent batch.
             self.input_batch.num_computed_tokens_cpu[req_index] = (
                 num_computed_tokens)
-            self.input_batch.block_table.append_row(req_data.new_block_ids,
-                                                    req_index)
+
+            # After sparse eviction the runner resets the block table row with
+            # the compacted retained blocks so the attention kernel only reads
+            # them.  num_kv_tokens tracks how many KV tokens are in the cache
+            # (< num_computed_tokens after eviction) and is used for seq_lens
+            # while positions still use num_computed_tokens for correct RoPE.
+            if req_data.block_table_reset:
+                self.input_batch.block_table.add_row(req_data.new_block_ids,
+                                                     req_index)
+                # Eviction happened: use the explicitly provided KV token count.
+                self.input_batch.num_kv_tokens_cpu[req_index] = (
+                    req_data.num_kv_tokens)
+            else:
+                self.input_batch.block_table.append_row(req_data.new_block_ids,
+                                                        req_index)
+                # No eviction: grow num_kv_tokens by the tokens scheduled this
+                # step (same as num_computed_tokens for a fresh request, but
+                # stays below num_computed_tokens after a prior eviction).
+                scheduled = num_computed_tokens - prev_num_computed_tokens
+                self.input_batch.num_kv_tokens_cpu[req_index] += max(
+                    scheduled, 0)
             # Add new_token_ids to token_ids_cpu.
             start_token_index = num_computed_tokens
             end_token_index = num_computed_tokens + len(req_data.new_token_ids)
@@ -554,8 +574,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.query_start_loc_np[0] = 0
         self.query_start_loc_np[1:num_reqs + 1] = cu_num_tokens
 
+        # Use num_kv_tokens_cpu (not num_computed_tokens_cpu) so that after
+        # sparse eviction the attention kernel only iterates over retained
+        # blocks.  Positions are computed separately from num_computed_tokens_cpu
+        # so RoPE encoding is still correct for newly generated tokens.
         self.seq_lens_np[:num_reqs] = (
-            self.input_batch.num_computed_tokens_cpu[:num_reqs] +
+            self.input_batch.num_kv_tokens_cpu[:num_reqs] +
             num_scheduled_tokens)
 
         # Copy the tensors to the GPU.
@@ -1702,7 +1726,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         sliding_window=attn_module.sliding_window,
                         use_mla=use_mla)
                 else:
-                    kv_cache_spec[layer_name] = FullAttentionSpec(
+                    import os
+                    _use_sparse = os.environ.get("KV_SPARSIFY_POLICY") is not None
+                    spec_cls = SparseAttentionSpec if _use_sparse else FullAttentionSpec
+                    kv_cache_spec[layer_name] = spec_cls(
                         block_size=block_size,
                         num_kv_heads=attn_module.num_kv_heads,
                         head_size=attn_module.head_size,

@@ -81,6 +81,26 @@ class KVCacheManager:
         self.num_cached_block: dict[str, int] = {}
         self.prefix_cache_stats = PrefixCacheStats()
 
+        # Tracks which requests had blocks evicted during the current
+        # allocate_slots call so the scheduler can signal a block table reset.
+        self._evicted_req_ids: set[str] = set()
+
+    def get_num_kv_tokens(self, req_id: str) -> int:
+        """Number of *already-computed* KV tokens for this request.
+
+        This is used as the attention seq_len after eviction.  We must NOT
+        include blocks allocated for the *current* chunk (they are in
+        req_to_blocks but not yet computed), so we ask the eviction manager
+        for the retained token count it recorded at eviction time.
+        """
+        req_blocks = self.req_to_blocks.get(req_id, [])
+        if hasattr(self.specialized_manager, 'get_num_retained_tokens'):
+            retained = self.specialized_manager.get_num_retained_tokens(
+                req_blocks)
+            if retained is not None:
+                return retained
+        return len(req_blocks) * self.block_size
+
     @property
     def usage(self) -> float:
         """Get the KV cache usage.
@@ -211,12 +231,25 @@ class KVCacheManager:
             req_blocks, request.num_computed_tokens)
         self.block_pool.free_blocks(removed_blocks)
 
+        # Track whether eviction + compaction happened so the scheduler can
+        # trigger a GPU block table reset for this request.
+        if removed_blocks:
+            self._evicted_req_ids.add(request.request_id)
+        else:
+            self._evicted_req_ids.discard(request.request_id)
+
         # The number of computed tokens is the number of computed tokens plus
         # the new prefix caching hits
         num_computed_tokens = (request.num_computed_tokens +
                                len(new_computed_blocks) * self.block_size)
+
+        # After sparse eviction + compaction, len(req_blocks) no longer equals
+        # num_computed_tokens // block_size.  Base the new-block calculation on
+        # the blocks we currently hold so we don't try to re-allocate already-
+        # evicted slots.
+        current_kv_tokens = len(req_blocks) * self.block_size
         num_required_blocks = cdiv(
-            num_computed_tokens + num_tokens + num_lookahead_tokens,
+            current_kv_tokens + num_tokens + num_lookahead_tokens,
             self.block_size)
         num_new_blocks = (num_required_blocks - len(req_blocks) -
                           len(new_computed_blocks))

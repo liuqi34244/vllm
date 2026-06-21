@@ -5,7 +5,7 @@ from vllm.utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import BlockHashType, KVCacheBlock
 from vllm.v1.kv_cache_interface import (FullAttentionSpec, KVCacheSpec,
-                                        SlidingWindowSpec)
+                                        SlidingWindowSpec, SparseAttentionSpec)
 
 
 class SpecializedManager(ABC):
@@ -156,6 +156,25 @@ spec_manager_map: dict[type[KVCacheSpec], type[SpecializedManager]] = {
 
 def get_specialized_manager(kv_cache_spec: KVCacheSpec,
                             block_pool: BlockPool) -> SpecializedManager:
+    # SparseAttentionSpec 需要额外的 eviction_policy 参数，单独处理
+    if isinstance(kv_cache_spec, SparseAttentionSpec):
+        import os
+        from vllm.v1.core.sparsify.eviction_policy import POLICY_REGISTRY
+        from vllm.v1.core.sparsify.sparse_specialized_manager import (
+            SparseAttentionManager)
+        policy_name = os.environ.get("KV_SPARSIFY_POLICY", "streaming_llm")
+        sink = int(os.environ.get("KV_SPARSIFY_SINK_BLOCKS", "4"))
+        budget = int(os.environ.get("KV_SPARSIFY_BUDGET_BLOCKS", "256"))
+        seed = int(os.environ.get("KV_SPARSIFY_SEED", "42"))
+        policy_cls = POLICY_REGISTRY[policy_name]
+        if policy_name == "random":
+            policy = policy_cls(num_sink_blocks=sink,
+                                max_retained_blocks=budget, seed=seed)
+        else:
+            policy = policy_cls(num_sink_blocks=sink,
+                                max_retained_blocks=budget)
+        return SparseAttentionManager(kv_cache_spec, block_pool, policy)
+
     manager_class = spec_manager_map[type(kv_cache_spec)]
     manager = manager_class(kv_cache_spec, block_pool)
     return manager

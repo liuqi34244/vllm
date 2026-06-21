@@ -70,6 +70,19 @@ class AttentionSpec(KVCacheSpec):
 
 
 @dataclass
+class SparseAttentionSpec(AttentionSpec):
+    """稀疏化 KV cache 规格，用于选择 SparseAttentionManager。"""
+
+    @property
+    def type_id(self) -> str:
+        return f"sparse_attention_{self.block_size}_{self.page_size_bytes}"
+
+    def max_memory_usage_bytes(self, vllm_config: "VllmConfig") -> int:
+        max_model_len = vllm_config.model_config.max_model_len
+        return cdiv(max_model_len, self.block_size) * self.page_size_bytes
+
+
+@dataclass
 class FullAttentionSpec(AttentionSpec):
 
     @property

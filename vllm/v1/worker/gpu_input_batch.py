@@ -97,6 +97,12 @@ class InputBatch:
         self.num_computed_tokens_cpu = \
             self.num_computed_tokens_cpu_tensor.numpy()
 
+        # Tracks how many tokens are actually present in the KV cache after
+        # sparse eviction.  Equals num_computed_tokens when no eviction has
+        # happened.  Used as the attention seq_len so the kernel only reads
+        # the retained blocks, while positions still use num_computed_tokens.
+        self.num_kv_tokens_cpu = np.zeros(max_num_reqs, dtype=np.int32)
+
         # Block table.
         self.block_table = BlockTable(
             max_num_reqs=max_num_reqs,
@@ -264,6 +270,7 @@ class InputBatch:
         self.num_tokens_no_spec[req_index] = request.num_tokens
 
         self.num_computed_tokens_cpu[req_index] = request.num_computed_tokens
+        self.num_kv_tokens_cpu[req_index] = request.num_computed_tokens
         self.block_table.add_row(request.block_ids, req_index)
 
         sampling_params = request.sampling_params
@@ -409,6 +416,8 @@ class InputBatch:
             self.num_prompt_tokens[i2], self.num_prompt_tokens[i1]
         self.num_computed_tokens_cpu[i1], self.num_computed_tokens_cpu[i2] =\
             self.num_computed_tokens_cpu[i2], self.num_computed_tokens_cpu[i1]
+        self.num_kv_tokens_cpu[i1], self.num_kv_tokens_cpu[i2] =\
+            self.num_kv_tokens_cpu[i2], self.num_kv_tokens_cpu[i1]
         self.temperature_cpu[i1], self.temperature_cpu[i2] =\
             self.temperature_cpu[i2], self.temperature_cpu[i1]
         self.top_p_cpu[i1], self.top_p_cpu[i2] =\
@@ -490,6 +499,8 @@ class InputBatch:
                 last_req_index]
             self.num_computed_tokens_cpu[
                 empty_index] = self.num_computed_tokens_cpu[last_req_index]
+            self.num_kv_tokens_cpu[
+                empty_index] = self.num_kv_tokens_cpu[last_req_index]
             self.block_table.move_row(last_req_index, empty_index)
             self.temperature_cpu[empty_index] = self.temperature_cpu[
                 last_req_index]

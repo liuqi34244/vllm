@@ -232,9 +232,18 @@ class Scheduler(SchedulerInterface):
                 # Therefore, we might introduce some additional
                 # cycle to fill in the bitmask, which could be a big no-op.
                 structured_output_request_ids[request.request_id] = req_index
-            req_to_new_block_ids[request.request_id] = [
-                b.block_id for b in new_blocks
-            ]
+            if request.request_id in self.kv_cache_manager._evicted_req_ids:
+                # Eviction + compaction happened: send all retained blocks so
+                # the runner can replace (not append) the GPU block table row.
+                full_blocks = self.kv_cache_manager.req_to_blocks[
+                    request.request_id]
+                req_to_new_block_ids[request.request_id] = [
+                    b.block_id for b in full_blocks
+                ]
+            else:
+                req_to_new_block_ids[request.request_id] = [
+                    b.block_id for b in new_blocks
+                ]
             num_scheduled_tokens[request.request_id] = num_new_tokens
             token_budget -= num_new_tokens
             req_index += 1
@@ -423,6 +432,16 @@ class Scheduler(SchedulerInterface):
                 len(scheduled_spec_decode_tokens.get(req.request_id, ())),
                 req_to_new_block_ids[req.request_id],
                 resumed_from_preemption=False,
+                # Only pass num_kv_tokens when eviction happened this step.
+                # For non-evicted requests -1 tells the runner to use
+                # num_computed_tokens (original behaviour, avoids pre-alloc
+                # block count mismatch).
+                num_kv_tokens=(
+                    self.kv_cache_manager.get_num_kv_tokens(req.request_id)
+                    if req.request_id in self.kv_cache_manager._evicted_req_ids
+                    else -1),
+                block_table_reset=(
+                    req.request_id in self.kv_cache_manager._evicted_req_ids),
             ) for req in scheduled_running_reqs
         ]
         scheduler_output = SchedulerOutput(
@@ -465,6 +484,8 @@ class Scheduler(SchedulerInterface):
         num_scheduled_spec_tokens: int,
         new_block_ids: list[int],
         resumed_from_preemption: bool,
+        num_kv_tokens: int = -1,
+        block_table_reset: bool = False,
     ) -> CachedRequestData:
         # OPTIMIZATION: Cache the CachedRequestData objects to avoid creating
         # them at each scheduling step.
@@ -478,11 +499,17 @@ class Scheduler(SchedulerInterface):
             req_data.new_token_ids = new_token_ids
             req_data.new_block_ids = new_block_ids
             req_data.num_computed_tokens = num_computed_tokens
+            req_data.num_kv_tokens = num_kv_tokens
+            req_data.block_table_reset = block_table_reset
         else:
-            req_data = CachedRequestData.from_request(request,
-                                                      resumed_from_preemption,
-                                                      new_token_ids,
-                                                      new_block_ids)
+            req_data = CachedRequestData.from_request(
+                request,
+                resumed_from_preemption,
+                new_token_ids,
+                new_block_ids,
+                num_kv_tokens=num_kv_tokens,
+                block_table_reset=block_table_reset,
+            )
             self._cached_reqs_data[request.request_id] = req_data
         return req_data
 

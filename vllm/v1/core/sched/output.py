@@ -60,6 +60,16 @@ class CachedRequestData:
     new_token_ids: list[int]
     new_block_ids: list[int]
     num_computed_tokens: int
+    # Number of tokens actually present in the KV cache after sparse eviction.
+    # -1 means no eviction: use num_computed_tokens for attention seq_len.
+    # When >= 0 the runner replaces the GPU block table row with new_block_ids
+    # (which contains the full compacted set) and uses this value for seq_len
+    # instead of num_computed_tokens, so the attention kernel only reads the
+    # retained blocks while positions are still computed from num_computed_tokens.
+    num_kv_tokens: int = -1
+    # When True, new_block_ids contains all current blocks (not just new ones)
+    # and the runner must reset (not append) the block table row.
+    block_table_reset: bool = False
 
     @classmethod
     def from_request(
@@ -68,6 +78,8 @@ class CachedRequestData:
         resumed_from_preemption: bool,
         new_token_ids: list[int],
         new_block_ids: list[int],
+        num_kv_tokens: int = -1,
+        block_table_reset: bool = False,
     ) -> CachedRequestData:
         return cls(
             req_id=request.request_id,
@@ -75,6 +87,8 @@ class CachedRequestData:
             new_token_ids=new_token_ids,
             new_block_ids=new_block_ids,
             num_computed_tokens=request.num_computed_tokens,
+            num_kv_tokens=num_kv_tokens,
+            block_table_reset=block_table_reset,
         )
 
 
