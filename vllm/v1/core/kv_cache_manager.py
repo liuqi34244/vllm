@@ -62,6 +62,15 @@ class KVCacheManager:
             block_pool=self.block_pool,
         )
 
+        # Sparse eviction (StreamingLLM / random) compacts the block table
+        # and sets seq_len = len(retained_blocks) * block_size.  Preallocated
+        # blocks beyond required tokens are EMPTY but fall inside that window,
+        # so FlashAttention reads stale data from them → garbage output.
+        # Fix: disable preallocate entirely when sparse eviction is active.
+        if hasattr(self.specialized_manager, '_retained'):
+            self.num_preallocate_tokens = 0
+            self.num_preallocate_blocks = 0
+
         # Mapping from request ID to blocks to track the blocks allocated
         # for each request, so that we can free the blocks when the request
         # is finished.
@@ -81,9 +90,19 @@ class KVCacheManager:
         self.num_cached_block: dict[str, int] = {}
         self.prefix_cache_stats = PrefixCacheStats()
 
-        # Tracks which requests had blocks evicted during the current
-        # allocate_slots call so the scheduler can signal a block table reset.
+        # Permanent flag: set when a request has ever had blocks evicted.
+        # Used in allocate_slots to switch from num_computed_tokens to
+        # len(req_blocks) for the "current KV tokens" calculation, since
+        # compaction breaks the num_computed_tokens == len(blocks)*block_size
+        # invariant.
         self._evicted_req_ids: set[str] = set()
+
+        # One-shot flag: set when eviction happened in the CURRENT
+        # allocate_slots call.  The scheduler reads this to decide whether to
+        # send a full block-table reset this step, then clears it immediately.
+        # This ensures block_table_reset fires exactly once per eviction event
+        # rather than on every subsequent decode step.
+        self._reset_needed_req_ids: set[str] = set()
 
     def get_num_kv_tokens(self, req_id: str) -> int:
         """Number of *already-computed* KV tokens for this request.
@@ -234,9 +253,15 @@ class KVCacheManager:
         # Track whether eviction + compaction happened so the scheduler can
         # trigger a GPU block table reset for this request.
         if removed_blocks:
+            # _evicted_req_ids stays set for the request's lifetime so that
+            # allocate_slots always uses len(req_blocks) (compacted length) for
+            # current_kv_tokens instead of num_computed_tokens.
             self._evicted_req_ids.add(request.request_id)
-        else:
-            self._evicted_req_ids.discard(request.request_id)
+            # _reset_needed_req_ids is a one-shot flag: the scheduler reads it
+            # once per eviction event to trigger a full block-table reset, then
+            # clears it.  This avoids resetting (and clobbering num_kv_tokens)
+            # on every subsequent decode step.
+            self._reset_needed_req_ids.add(request.request_id)
 
         # The number of computed tokens is the number of computed tokens plus
         # the new prefix caching hits
@@ -244,10 +269,14 @@ class KVCacheManager:
                                len(new_computed_blocks) * self.block_size)
 
         # After sparse eviction + compaction, len(req_blocks) no longer equals
-        # num_computed_tokens // block_size.  Base the new-block calculation on
-        # the blocks we currently hold so we don't try to re-allocate already-
-        # evicted slots.
-        current_kv_tokens = len(req_blocks) * self.block_size
+        # num_computed_tokens // block_size.  Use the evicted-request path to
+        # avoid re-allocating already-evicted slots; for normal full-attention
+        # requests use the original vLLM formula so preallocated blocks don't
+        # inflate the count and trigger the max_num_blocks assertion.
+        if request.request_id in self._evicted_req_ids:
+            current_kv_tokens = self.get_num_kv_tokens(request.request_id)
+        else:
+            current_kv_tokens = num_computed_tokens
         num_required_blocks = cdiv(
             current_kv_tokens + num_tokens + num_lookahead_tokens,
             self.block_size)
@@ -346,6 +375,10 @@ class KVCacheManager:
 
         self.block_pool.free_blocks(ordered_blocks)
         self.num_cached_block.pop(request.request_id, None)
+        self._evicted_req_ids.discard(request.request_id)
+        self._reset_needed_req_ids.discard(request.request_id)
+        if hasattr(self.specialized_manager, 'free_request'):
+            self.specialized_manager.free_request(blocks)
 
     def reset_prefix_cache(self) -> bool:
         """Reset prefix cache. This function may be used in RLHF

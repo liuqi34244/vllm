@@ -146,6 +146,10 @@ class Scheduler(SchedulerInterface):
 
         req_to_new_block_ids: dict[str, list[int]] = {}
         num_scheduled_tokens: dict[str, int] = {}
+        # Tracks which running requests had a block-table reset this step
+        # (i.e., eviction just happened).  Used to set block_table_reset and
+        # num_kv_tokens in the output; cleared per-request in the loop below.
+        block_table_reset_req_ids: set[str] = set()
         token_budget = self.max_num_scheduled_tokens
         # Encoder-related.
         scheduled_encoder_inputs: dict[str, list[int]] = {}
@@ -232,9 +236,14 @@ class Scheduler(SchedulerInterface):
                 # Therefore, we might introduce some additional
                 # cycle to fill in the bitmask, which could be a big no-op.
                 structured_output_request_ids[request.request_id] = req_index
-            if request.request_id in self.kv_cache_manager._evicted_req_ids:
-                # Eviction + compaction happened: send all retained blocks so
-                # the runner can replace (not append) the GPU block table row.
+            if request.request_id in self.kv_cache_manager._reset_needed_req_ids:
+                # Eviction + compaction just happened this step: send all
+                # retained blocks so the runner replaces the GPU block table row.
+                # Clear both the one-shot flag and record which requests need a
+                # full reset so the output builder (below) can set the field.
+                self.kv_cache_manager._reset_needed_req_ids.discard(
+                    request.request_id)
+                block_table_reset_req_ids.add(request.request_id)
                 full_blocks = self.kv_cache_manager.req_to_blocks[
                     request.request_id]
                 req_to_new_block_ids[request.request_id] = [
@@ -438,10 +447,10 @@ class Scheduler(SchedulerInterface):
                 # block count mismatch).
                 num_kv_tokens=(
                     self.kv_cache_manager.get_num_kv_tokens(req.request_id)
-                    if req.request_id in self.kv_cache_manager._evicted_req_ids
+                    if req.request_id in block_table_reset_req_ids
                     else -1),
                 block_table_reset=(
-                    req.request_id in self.kv_cache_manager._evicted_req_ids),
+                    req.request_id in block_table_reset_req_ids),
             ) for req in scheduled_running_reqs
         ]
         scheduler_output = SchedulerOutput(

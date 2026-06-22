@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import gc
+import os
 import time
 import weakref
 from typing import TYPE_CHECKING, Optional, Union
@@ -256,6 +257,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                                          device="cpu",
                                          pin_memory=self.pin_memory)
         self.positions_np = self.positions_cpu.numpy()
+        # Separate buffer for slot_mapping positions: after KV eviction+compaction
+        # num_kv_tokens < num_computed_tokens.  Slot mapping must use the
+        # compacted KV position (num_kv_tokens_cpu) so the new token's KV lands
+        # in the correct block-table slot that seq_lens will cover.  Q positions
+        # (for RoPE) still use num_computed_tokens_cpu via positions_np above.
+        self.kv_positions_cpu = torch.zeros(self.max_num_tokens,
+                                            dtype=torch.int64,
+                                            device="cpu",
+                                            pin_memory=self.pin_memory)
+        self.kv_positions_np = self.kv_positions_cpu.numpy()
         self.slot_mapping_cpu = torch.zeros(self.max_num_tokens,
                                             dtype=torch.int32,
                                             device="cpu",
@@ -399,7 +410,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 req_state.output_token_ids.extend(
                     req_data.new_token_ids[-num_new_tokens:])
             # Update the block IDs.
-            if not req_data.resumed_from_preemption:
+            if req_data.block_table_reset:
+                # Sparse eviction sends the full compacted block table, not a
+                # delta. Keep the cached request state in sync with the GPU
+                # block table reset below.
+                req_state.block_ids = list(req_data.new_block_ids)
+            elif not req_data.resumed_from_preemption:
                 # Append the new blocks to the existing block IDs.
                 req_state.block_ids.extend(req_data.new_block_ids)
             else:
@@ -526,11 +542,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Step 3. [0, 1, 0, 1, 2, 3, 4, 0, 1, 2]
         arange = self.arange_np[:total_num_scheduled_tokens] - cumsums_offsets
 
-        # Get positions.
+        # Get positions for Q (used for RoPE and reading token_ids_cpu).
         positions_np = self.positions_np[:total_num_scheduled_tokens]
         np.add(self.input_batch.num_computed_tokens_cpu[req_indices],
                arange,
                out=positions_np)
+
+        # Compute KV positions for slot_mapping.  After eviction+compaction,
+        # num_kv_tokens < num_computed_tokens.  Slot_mapping must use the
+        # compacted KV cursor so new tokens land where seq_lens will read them.
+        kv_positions_np = self.kv_positions_np[:total_num_scheduled_tokens]
+        np.add(self.input_batch.num_kv_tokens_cpu[req_indices],
+               arange,
+               out=kv_positions_np)
 
         # Calculate M-RoPE positions.
         # Only relevant for models using M-RoPE (e.g, Qwen2-VL)
@@ -559,13 +583,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # NOTE(woosuk): We can't simply use `token_indices // block_size` here
         # because M (max_model_len) is not necessarily divisible by block_size.
         block_table_indices = (req_indices * self.max_num_blocks_per_req +
-                               positions_np // self.block_size)
+                               kv_positions_np // self.block_size)
         # NOTE(woosuk): We use torch.index_select instead of np.take here
         # because torch.index_select is much faster than np.take for large
         # tensors.
         block_table_cpu = self.input_batch.block_table.get_cpu_tensor()
         block_numbers = block_table_cpu.flatten()[block_table_indices].numpy()
-        block_offsets = positions_np % self.block_size
+        block_offsets = kv_positions_np % self.block_size
         np.add(block_numbers * self.block_size,
                block_offsets,
                out=self.slot_mapping_np[:total_num_scheduled_tokens])
@@ -581,6 +605,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.seq_lens_np[:num_reqs] = (
             self.input_batch.num_kv_tokens_cpu[:num_reqs] +
             num_scheduled_tokens)
+        if os.environ.get("KV_SPARSIFY_DEBUG") == "1":
+            print(
+                "[KV_SPARSIFY_DEBUG] runner "
+                f"num_reqs={num_reqs} "
+                f"scheduled={num_scheduled_tokens[:num_reqs].tolist()} "
+                f"computed={self.input_batch.num_computed_tokens_cpu[:num_reqs].tolist()} "
+                f"kv={self.input_batch.num_kv_tokens_cpu[:num_reqs].tolist()} "
+                f"seq_lens={self.seq_lens_np[:num_reqs].tolist()} "
+                f"block_rows={self.input_batch.block_table.num_blocks_per_row[:num_reqs].tolist()}",
+                flush=True,
+            )
 
         # Copy the tensors to the GPU.
         self.input_ids[:total_num_scheduled_tokens].copy_(

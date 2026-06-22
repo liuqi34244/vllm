@@ -23,7 +23,8 @@ class EvictionDecision:
 class EvictionPolicy(ABC):
     """驱逐策略的抽象基类。"""
 
-    def __init__(self, num_sink_blocks: int, max_retained_blocks: int):
+    def __init__(self, num_sink_blocks: int, max_retained_blocks: int,
+                 evict_chunk_blocks: int = 0):
         """
         Args:
             num_sink_blocks: 永久保留的开头 block 数（sink tokens，
@@ -32,6 +33,10 @@ class EvictionPolicy(ABC):
         """
         self.num_sink_blocks = num_sink_blocks
         self.max_retained_blocks = max_retained_blocks
+        self.evict_chunk_blocks = max(0, evict_chunk_blocks)
+
+    def _num_blocks_to_evict(self, overflow: int, evictable_count: int) -> int:
+        return min(evictable_count, overflow + self.evict_chunk_blocks)
 
     @abstractmethod
     def select_eviction(self, num_logical_blocks: int) -> EvictionDecision:
@@ -71,39 +76,45 @@ class StreamingLLMPolicy(EvictionPolicy):
             # 还没超出预算，不需要驱逐
             return EvictionDecision([])
         # 驱逐 sink 之后最老的 overflow 个 block
+        evict_count = self._num_blocks_to_evict(
+            overflow, num_logical_blocks - self.num_sink_blocks)
         evict = list(range(self.num_sink_blocks,
-                           self.num_sink_blocks + overflow))
+                           self.num_sink_blocks + evict_count))
         return EvictionDecision(evict)
 
 
 class RandomBlockPolicy(EvictionPolicy):
     """
-    随机驱逐：相同预算下，从所有非 sink block 里随机决定保留哪些。
+    随机驱逐：相同预算下，从中间 block 里随机决定驱逐哪些。
 
     与 StreamingLLM 的区别：
     - StreamingLLM 固定保留"最近的 N 个 block"
-    - Random 随机保留任意 N 个 block（可能保留旧的、丢掉近期的）
+    - Random 固定保留 sink 和最新 block，但从中间区域随机保留
 
-    因此 Random 在依赖近期上下文的任务上会比 StreamingLLM 略差，
-    这正是我们实验想要验证的：即使算法更差，与 StreamingLLM 差距也有限。
+    最新 block 往往包含当前问题/摘要指令。如果随机把它丢掉，模型会
+    退化成没有看到任务指令的生成，这不是我们想比较的 KV 选择算法。
     """
 
     def __init__(self, num_sink_blocks: int, max_retained_blocks: int,
-                 seed: int = 42):
-        super().__init__(num_sink_blocks, max_retained_blocks)
+                 seed: int = 42, evict_chunk_blocks: int = 0):
+        super().__init__(num_sink_blocks, max_retained_blocks,
+                         evict_chunk_blocks)
+        if max_retained_blocks <= num_sink_blocks:
+            raise ValueError(
+                "max_retained_blocks must be greater than num_sink_blocks "
+                "so random eviction can preserve the newest block.")
         self.rng = random.Random(seed)
 
     def select_eviction(self, num_logical_blocks: int) -> EvictionDecision:
         overflow = num_logical_blocks - self.max_retained_blocks
         if overflow <= 0:
             return EvictionDecision([])
-        # 可驱逐区域：sink 之后的所有 block（不区分新旧）
-        all_evictable = list(range(self.num_sink_blocks, num_logical_blocks))
-        num_keep = self.max_retained_blocks - self.num_sink_blocks
-        # 随机选出保留的 block，其余全部驱逐
-        keep = set(self.rng.sample(all_evictable,
-                                   min(num_keep, len(all_evictable))))
-        evict = sorted(i for i in all_evictable if i not in keep)
+        # 可驱逐区域：sink 之后、最新 block 之前的中间区域。
+        # 最新 block 保留下来，避免丢失当前问题/summary 指令。
+        newest_block_idx = num_logical_blocks - 1
+        evictable = list(range(self.num_sink_blocks, newest_block_idx))
+        evict_count = self._num_blocks_to_evict(overflow, len(evictable))
+        evict = sorted(self.rng.sample(evictable, k=evict_count))
         return EvictionDecision(evict)
 
 

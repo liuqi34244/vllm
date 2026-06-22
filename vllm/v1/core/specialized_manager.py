@@ -166,13 +166,17 @@ def get_specialized_manager(kv_cache_spec: KVCacheSpec,
         sink = int(os.environ.get("KV_SPARSIFY_SINK_BLOCKS", "4"))
         budget = int(os.environ.get("KV_SPARSIFY_BUDGET_BLOCKS", "256"))
         seed = int(os.environ.get("KV_SPARSIFY_SEED", "42"))
+        evict_chunk_blocks = int(
+            os.environ.get("KV_SPARSIFY_EVICT_CHUNK_BLOCKS", "0"))
         policy_cls = POLICY_REGISTRY[policy_name]
         if policy_name == "random":
             policy = policy_cls(num_sink_blocks=sink,
-                                max_retained_blocks=budget, seed=seed)
+                                max_retained_blocks=budget, seed=seed,
+                                evict_chunk_blocks=evict_chunk_blocks)
         else:
             policy = policy_cls(num_sink_blocks=sink,
-                                max_retained_blocks=budget)
+                                max_retained_blocks=budget,
+                                evict_chunk_blocks=evict_chunk_blocks)
         return SparseAttentionManager(kv_cache_spec, block_pool, policy)
 
     manager_class = spec_manager_map[type(kv_cache_spec)]
